@@ -47,25 +47,32 @@ impl Part {
         let file = self.file.take().unwrap();
         delete_on_close(&file, false).map_err(|e| format!("Couldn't save the file ({e})"))?;
         drop(file);
-        let mut tries = 0;
-        loop {
-            let dest = free_name(dir, name);
-            // Without flags this never replaces a file that appeared in the meantime.
-            let moved = unsafe { MoveFileExW(&HSTRING::from(self.path.as_os_str()), &HSTRING::from(dest.as_os_str()), MOVE_FILE_FLAGS(0)) };
-            if let Err(e) = moved {
-                tries += 1;
-                // Virus scanners like to hold a new file for a moment.
-                if tries < 40 { std::thread::sleep(std::time::Duration::from_millis(50)); continue; }
-                let _ = std::fs::remove_file(&self.path);
-                return Err(format!("Couldn't save the file ({})", e.message()));
-            }
-            // Same mark that browsers leave, so Windows checks programs before they run.
-            let mut mark = dest.as_os_str().to_owned();
-            mark.push(":Zone.Identifier");
-            let _ = std::fs::write(PathBuf::from(mark), "[ZoneTransfer]\r\nZoneId=3\r\n");
-            return Ok(dest);
-        }
+        let moved = move_new(&self.path, || free_name(dir, name));
+        match &moved { Ok(dest) => mark(dest), Err(_) => { let _ = std::fs::remove_file(&self.path); } }
+        moved
     }
+}
+
+/// Renames without ever replacing something that exists.
+pub fn move_new(from: &Path, to: impl Fn() -> PathBuf) -> Result<PathBuf, String> {
+    let mut tries = 0;
+    loop {
+        let dest = to();
+        // Without flags this fails if the name was taken in the meantime.
+        let moved = unsafe { MoveFileExW(&HSTRING::from(from.as_os_str()), &HSTRING::from(dest.as_os_str()), MOVE_FILE_FLAGS(0)) };
+        let Err(e) = moved else { return Ok(dest) };
+        tries += 1;
+        // Virus scanners like to hold a new file for a moment.
+        if tries >= 60 { return Err(format!("Couldn't save it ({})", e.message())); }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Same mark that browsers leave, so Windows checks programs before they run.
+pub fn mark(file: &Path) {
+    let mut m = file.as_os_str().to_owned();
+    m.push(":Zone.Identifier");
+    let _ = std::fs::write(PathBuf::from(m), "[ZoneTransfer]\r\nZoneId=3\r\n");
 }
 
 fn delete_on_close(f: &File, yes: bool) -> windows::core::Result<()> {
@@ -81,13 +88,13 @@ pub fn fmt_size(n: u64) -> String {
 }
 
 /// A name from another computer, made safe to use inside a folder on this one.
-pub fn safe_name(name: &str) -> String {
+pub fn safe_name(name: &str, max: usize) -> String {
     let n: String = name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
     let n = n.trim_start();
     // Shorten long names in the middle, so they keep their extension.
-    let n = if n.chars().count() > 150 {
+    let n = if n.chars().count() > max {
         let ext: String = Path::new(n).extension().map(|e| format!(".{}", e.to_string_lossy())).filter(|e| e.chars().count() < 20).unwrap_or_default();
-        n.chars().take(150 - ext.chars().count()).collect::<String>() + &ext
+        n.chars().take(max - ext.chars().count()).collect::<String>() + &ext
     } else { n.to_string() };
     let n = n.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     // Windows treats these as devices, with any extension.
@@ -97,7 +104,7 @@ pub fn safe_name(name: &str) -> String {
     if n.is_empty() { "file".into() } else if device { format!("_{n}") } else { n.into() }
 }
 
-fn free_name(dir: &Path, name: &str) -> PathBuf {
+pub fn free_name(dir: &Path, name: &str) -> PathBuf {
     let p = Path::new(name);
     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
     let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();

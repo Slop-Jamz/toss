@@ -22,6 +22,7 @@ pub fn run(args: &[String]) -> i32 {
             loop { std::thread::sleep(Duration::from_secs(1)); }
         }
         "--get" => {
+            crate::folder::clean_up(args[3].as_ref());
             let r = Receiver::start(rt.handle(), args[2].clone(), args[3].clone().into(), quiet());
             let t = Instant::now();
             let mut last = Link::Looking;
@@ -36,7 +37,7 @@ pub fn run(args: &[String]) -> i32 {
             let _ = rt.block_on(r.close());
             0
         }
-        "--selftest" => { let ok = selftest(&rt); println!("{}", if ok { "ALL PASSED" } else { "FAILED" }); !ok as i32 }
+        "--selftest" => { let ok = selftest(&rt) & foldertest(&rt); println!("{}", if ok { "ALL PASSED" } else { "FAILED" }); !ok as i32 }
         a => { println!("unknown option {a}"); 2 }
     }
 }
@@ -52,8 +53,8 @@ fn selftest(rt: &tokio::runtime::Runtime) -> bool {
     let mut check = |what: &str, good: bool| { println!("{} {what}", if good { "ok  " } else { "FAIL" }); ok &= good; };
 
     let s = Sender::start(rt.handle(), new_code(), quiet());
-    let bad = s.add(vec![write("big ünï (1).bin", &data), write("empty.txt", b""), write("small.exe", b"hello"), write("changed.bin", b"before"), dir.clone()]);
-    check("a folder is refused", bad.len() == 1);
+    let bad = s.add(vec![write("big ünï (1).bin", &data), write("empty.txt", b""), write("small.exe", b"hello"), write("changed.bin", b"before"), dir.join("nothing here")]);
+    check("a missing file is refused", bad.len() == 1);
     check("sender goes live", wait(30, || s.st.lock().unwrap().live));
     let r = Receiver::start(rt.handle(), s.code.clone(), to.clone(), quiet());
     check("friend connects", wait(30, || r.st.lock().unwrap().link == Link::Connected));
@@ -86,6 +87,67 @@ fn selftest(rt: &tokio::runtime::Runtime) -> bool {
     rt.block_on(async { let _ = tokio::join!(s.close(), wrong.close()); });
     check("friend notices that the sender left", wait(12, || matches!(r.st.lock().unwrap().link, Link::Lost | Link::Offline)));
     let _ = rt.block_on(r.close());
+    let _ = std::fs::remove_dir_all(&dir); // this run's own folder
+    ok
+}
+
+fn foldertest(rt: &tokio::runtime::Runtime) -> bool {
+    use std::fs::{create_dir_all, read, write};
+    let dir = std::env::temp_dir().join(format!("toss-foldertest-{}", std::process::id()));
+    let (from, to) = (dir.join("Holiday photos"), dir.join("to"));
+    let mut data = vec![0u8; 60 << 20];
+    getrandom::fill(&mut data).unwrap();
+    for d in ["leer/noch leer", "a/b/c", "viele"] { create_dir_all(from.join(d)).unwrap(); }
+    for (n, d) in [("big.bin", &data[..]), ("a/b/c/ünï 日本.txt", b"deep"), ("a/empty", b""), ("a/run.exe", b"program"), ("a/edited.txt", b"before"), ("a/gone.txt", b"x"), ("a/file.lnk", &[0u8; 80])] { write(from.join(n), d).unwrap(); }
+    for i in 0..2000 { write(from.join(format!("viele/{i}.txt")), i.to_string()).unwrap(); }
+    // Shortcuts to folders: a link file and a junction.
+    let mut lnk = [0u8; 80];
+    (lnk[0], lnk[0x18]) = (0x4c, 0x10);
+    write(from.join("private.lnk"), lnk).unwrap();
+    create_dir_all(dir.join("private")).unwrap();
+    write(dir.join("private/secret.txt"), "secret").unwrap();
+    let junction = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(from.join("junction")).arg(dir.join("private")).output().is_ok_and(|o| o.status.success());
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+    std::fs::File::options().write(true).open(from.join("a/run.exe")).unwrap().set_modified(old).unwrap();
+
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| { println!("{} {what}", if good { "ok  " } else { "FAIL" }); ok &= good; };
+    check("a junction was made", junction);
+    let s = Sender::start(rt.handle(), new_code(), quiet());
+    s.add(vec![from.clone()]);
+    check("folder is listed", wait(20, || s.st.lock().unwrap().files.len() == 1));
+    let count = s.st.lock().unwrap().files[0].folder.as_ref().map(|f| f.sources.len());
+    check("links to folders are left out", count == Some(2007));
+    wait(30, || s.st.lock().unwrap().live);
+    write(from.join("a/edited.txt"), "after").unwrap();
+    std::fs::remove_file(from.join("a/gone.txt")).unwrap();
+    write(from.join("new.txt"), "new").unwrap();
+    let r = Receiver::start(rt.handle(), s.code.clone(), to.clone(), quiet());
+    check("folder arrives in the list", wait(40, || r.st.lock().unwrap().items.first().is_some_and(|i| i.folder == Some(2007))));
+    let item = || r.st.lock().unwrap().items[0].clone();
+    let names = || std::fs::read_dir(&to).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+    r.get(1);
+    wait(20, || item().got > 0);
+    r.cancel(1);
+    check("cancelled folder leaves nothing behind", wait(10, || names().is_empty()) && item().step == Step::Idle);
+    create_dir_all(to.join("Holiday photos")).unwrap();
+    let t = Instant::now();
+    r.get(1);
+    check("folder is saved", wait(60, || matches!(item().step, Step::Saved(_))));
+    println!("     2007 files, 60 MB in {:.1} s", t.elapsed().as_secs_f32());
+    let got = to.join("Holiday photos (1)");
+    check("an existing folder is left alone", item().step == Step::Saved(got.clone()) && names().len() == 2 && std::fs::read_dir(to.join("Holiday photos")).unwrap().count() == 0);
+    check("contents are identical", read(got.join("big.bin")).is_ok_and(|d| d == data) && read(got.join("a/b/c/ünï 日本.txt")).is_ok_and(|d| d == b"deep") && read(got.join("a/empty")).is_ok_and(|d| d.is_empty())
+        && (0..2000).all(|i| std::fs::read_to_string(got.join(format!("viele/{i}.txt"))).is_ok_and(|t| t == i.to_string())));
+    check("empty subfolders are kept", got.join("leer/noch leer").is_dir());
+    let mut skipped = item().skipped;
+    skipped.sort();
+    check("edited and deleted files are named", skipped == ["a/edited.txt", "a/gone.txt"] && !got.join("a/edited.txt").exists() && !got.join("a/gone.txt").exists());
+    check("new files and links aren't sent", !got.join("new.txt").exists() && !got.join("junction").exists() && !got.join("private.lnk").exists() && got.join("a/file.lnk").exists());
+    check("file dates and the Windows mark are kept", std::fs::metadata(got.join("a/run.exe")).and_then(|m| m.modified()).is_ok_and(|t| t == old) && std::fs::read_to_string(got.join("a/run.exe:Zone.Identifier")).is_ok_and(|t| t.contains("ZoneId=3")));
+    check("sender sees that it arrived", wait(5, || s.st.lock().unwrap().friends.first().is_some_and(|f| f.saved.contains(&1))));
+    rt.block_on(async { let _ = tokio::join!(s.close(), r.close()); });
+    let _ = std::fs::remove_dir(from.join("junction")); // only the link
     let _ = std::fs::remove_dir_all(&dir); // this run's own folder
     ok
 }

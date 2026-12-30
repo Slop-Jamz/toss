@@ -53,6 +53,8 @@ impl App {
             screen: Screen::Home, code_in: String::new(), problems: vec![], save_to: saved.unwrap_or_else(downloads_dir),
             ask: None, may_close: false, copied: None, awake: false, closing: vec![],
         };
+        let dirs = [app.save_to.clone(), downloads_dir()];
+        std::thread::spawn(move || for d in dirs { crate::folder::clean_up(&d); });
         // Development aid: TOSS_DEMO=send:CODE|file|file or get:CODE (getall: also downloads) opens straight into a transfer.
         if let Ok(d) = std::env::var("TOSS_DEMO") {
             if let Some(d) = d.strip_prefix("send:") {
@@ -76,9 +78,11 @@ impl App {
         if let Screen::Send(s) = &self.screen { self.problems = s.add(paths); return; }
         let s = Sender::start(self.rt.handle(), new_code(), self.repaint.clone());
         self.problems = s.add(paths);
-        if s.st.lock().unwrap().files.is_empty() { self.closing.push(s.close()); } else { self.screen = Screen::Send(s); }
+        if { let st = s.st.lock().unwrap(); st.files.is_empty() && st.reading.is_empty() } { self.closing.push(s.close()); } else { self.screen = Screen::Send(s); }
     }
     fn pick(&mut self) { if let Some(p) = rfd::FileDialog::new().set_title("Choose files to send").pick_files() { self.add(p); } }
+
+    fn pick_folder(&mut self) { if let Some(p) = rfd::FileDialog::new().set_title("Choose a folder to send").pick_folder() { self.add(vec![p]); } }
 
     fn join(&mut self, code: &str) {
         self.problems.clear();
@@ -96,7 +100,9 @@ impl App {
 
     fn home(&mut self, ui: &mut Ui) {
         let hover = ui.input(|i| !i.raw.hovered_files.is_empty());
-        if drop_area(ui, 150.0, "Drop files here to send", "or click to choose them", hover) { self.pick(); }
+        if drop_area(ui, 150.0, "Drop files or folders here to send", "or click to choose files", hover) { self.pick(); }
+        ui.add_space(6.0);
+        if folder_link(ui) { self.pick_folder(); }
         ui.add_space(24.0);
         ui.label(title("Got a code from a friend?"));
         ui.add_space(6.0);
@@ -118,6 +124,7 @@ impl App {
         let Screen::Send(s) = &self.screen else { return };
         let mut remove = None;
         let mut pick = false;
+        let pick_folder;
         {
             let st = s.st.lock().unwrap();
             egui::Frame::new().fill(LABEL).corner_radius(12.0).inner_margin(egui::Margin::symmetric(20, 16)).show(ui, |ui| {
@@ -142,10 +149,14 @@ impl App {
             };
             ui.add_space(14.0);
             for f in &st.files {
-                row(ui, &f.name, |ui| { if ui.button("Remove").clicked() { remove = Some(f.id); } }, |ui| { ui.label(dim(fmt_size(f.size))); });
+                row(ui, &f.name, |ui| { if ui.button("Remove").clicked() { remove = Some(f.id); } }, |ui| { ui.label(dim(what(f.folder.as_ref().map(|f| f.sources.len()), f.size))); });
             }
+            for p in &st.reading { row(ui, &p.file_name().unwrap_or(p.as_os_str()).to_string_lossy(), |_| {}, |ui| { ui.label(dim("Looking through this folder…")); }); }
             let hover = ui.input(|i| !i.raw.hovered_files.is_empty());
-            if drop_area(ui, 50.0, "Add more files", "", hover) { pick = true; }
+            if drop_area(ui, 50.0, "Add more files or folders", "", hover) { pick = true; }
+            ui.add_space(6.0);
+            pick_folder = folder_link(ui);
+            for p in &st.problems { ui.add_space(6.0); ui.label(RichText::new(p).color(BAD)); }
             self.show_problems(ui);
             ui.add_space(18.0);
             ui.label(title("Friends"));
@@ -159,7 +170,7 @@ impl App {
                         bar(ui, got, x.size);
                     } else {
                         let n = st.files.iter().filter(|x| f.saved.contains(&x.id)).count();
-                        let has = if n > 0 { format!(", has {n} of {} files", st.files.len()) } else { String::new() };
+                        let has = if n > 0 { if st.files.iter().any(|f| f.folder.is_some()) { format!(", has {n} of {}", st.files.len()) } else { format!(", has {n} of {} files", st.files.len()) } } else { String::new() };
                         ui.label(dim(format!("{}{has}", if f.online { "Connected" } else { "Disconnected" })));
                     }
                 });
@@ -167,6 +178,7 @@ impl App {
         }
         if let Some(id) = remove { s.remove(id); }
         if pick { self.pick(); }
+        if pick_folder { self.pick_folder(); }
     }
 
     fn get(&mut self, ui: &mut Ui) {
@@ -195,9 +207,17 @@ impl App {
                     Step::Saved(p) => if ui.button("Show in folder").clicked() { open = Some(p.clone()); },
                     _ => if ui.button("Cancel").clicked() { cancel = Some(i.id); },
                 }, |ui| match &i.step {
-                    Step::Idle => { ui.label(match &i.note { Some(n) => RichText::new(n).color(BAD), None => dim(fmt_size(i.size)) }); }
-                    Step::Queued => { ui.label(dim(format!("{}, waiting its turn", fmt_size(i.size)))); }
-                    Step::Saved(p) => { ui.label(dim(format!("{}, saved as {}", fmt_size(i.size), p.file_name().unwrap_or_default().to_string_lossy()))); }
+                    Step::Idle => { ui.label(match &i.note { Some(n) => RichText::new(n).color(BAD), None => dim(what(i.folder, i.size)) }); }
+                    Step::Queued => { ui.label(dim(format!("{}, waiting its turn", what(i.folder, i.size)))); }
+                    Step::Saved(p) => {
+                        ui.label(dim(format!("{}, saved as {}", what(i.folder, i.size), p.file_name().unwrap_or_default().to_string_lossy())));
+                        if let n @ 1.. = i.skipped.len() {
+                            let mut names = i.skipped.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                            if n > 3 { names += &format!(" and {} more", n - 3); }
+                            let r = ui.label(RichText::new(format!("{} left out, changed or unreadable on your friend's computer: {names}", files(n))).size(14.0).color(BAD));
+                            if n > 3 { r.on_hover_ui(|ui| { egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| ui.label(i.skipped.join("\n"))); }); }
+                        }
+                    }
                     Step::Active => {
                         let live = st.link == Link::Connected;
                         let left = if live && i.meter.rate > 1.0 { time_left((i.size - i.got.min(i.size)) as f64 / i.meter.rate) } else { String::new() };
@@ -285,7 +305,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.leave();
         let all = std::mem::take(&mut self.closing);
-        self.rt.block_on(async { let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async { for t in all { let _ = t.await; } }).await; });
+        self.rt.block_on(async { let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async { for t in all { let _ = t.await; } }).await; });
     }
 }
 
@@ -295,6 +315,10 @@ fn big() -> FontFamily { FontFamily::Name("big".into()) }
 fn title(s: &str) -> RichText { RichText::new(s).font(FontId::new(19.0, big())).color(INK) }
 fn dim(s: impl Into<String>) -> RichText { RichText::new(s).size(14.0).color(DIM) }
 fn go_button(s: &str) -> egui::Button<'static> { egui::Button::new(RichText::new(s).color(GO_INK)).fill(GO) }
+
+fn files(n: usize) -> String { if n == 1 { "1 file".into() } else { format!("{n} files") } }
+fn what(folder: Option<usize>, size: u64) -> String { match folder { Some(n) => format!("{}, {}", files(n), fmt_size(size)), None => fmt_size(size) } }
+fn folder_link(ui: &mut Ui) -> bool { ui.link(RichText::new("Choose a folder").size(14.0)).clicked() }
 
 fn row(ui: &mut Ui, name: &str, action: impl FnOnce(&mut Ui), body: impl FnOnce(&mut Ui)) {
     egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0, LINE)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {

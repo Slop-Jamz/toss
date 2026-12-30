@@ -3,6 +3,7 @@
 //!
 //! The receiver opens one control stream (JSON lines) and one stream per file.
 use crate::files::{safe_name, Part};
+use crate::folder::{self, Folder, FolderPart, List};
 use anyhow::{anyhow, bail, Result};
 use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt};
 use iroh::{Endpoint, SecretKey};
@@ -19,6 +20,9 @@ use tokio::time::{sleep, timeout};
 const ALPN: &[u8] = b"toss/1";
 const BLOCK: usize = 1 << 20;
 const BYE: VarInt = VarInt::from_u32(0);
+/// Ends a file inside a folder: complete, or left out.
+const END: u32 = 0;
+const SKIP: u32 = u32::MAX;
 const REFUSED: VarInt = VarInt::from_u32(1);
 const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // no I, L, O, 0, 1
 
@@ -68,12 +72,16 @@ fn transport() -> QuicTransportConfig {
 #[derive(Serialize, Deserialize)]
 struct Hello { proof: [u8; 32], who: u64 }
 #[derive(Serialize, Deserialize, Clone)]
-struct Entry { id: u64, name: String, size: u64 }
+struct Entry { id: u64, name: String, size: u64, /// Number of files, if it is a folder. Since 0.2.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")] folder: Option<usize> }
 /// What the receiver reports: progress, or a file that is saved.
 #[derive(Serialize, Deserialize)]
 enum Note { At { id: u64, got: u64 }, Saved { id: u64 }, Stopped }
 #[derive(Serialize, Deserialize)]
-struct Get { id: u64, from: u64 }
+struct Get { id: u64, from: u64, #[serde(default)] want: Want }
+/// Since 0.2.0; older versions only ask for files.
+#[derive(Serialize, Deserialize, Default, PartialEq)]
+enum Want { #[default] File, List, Folder { at: usize } }
 
 async fn put(s: &mut SendStream, m: &impl Serialize) -> Result<()> {
     let data = serde_json::to_vec(m)?;
@@ -111,7 +119,7 @@ fn is_direct(c: &Connection) -> Option<bool> { c.paths().iter().find(|p| p.is_se
 // ---------------------------------------------------------------------- sending
 
 #[derive(Clone)]
-pub struct Offer { pub id: u64, pub name: String, pub size: u64, path: PathBuf, time: Option<SystemTime> }
+pub struct Offer { pub id: u64, pub name: String, pub size: u64, path: PathBuf, time: Option<SystemTime>, pub folder: Option<Arc<Folder>> }
 
 pub struct Friend {
     who: u64, visit: u64,
@@ -122,11 +130,13 @@ pub struct Friend {
 }
 
 #[derive(Default)]
-pub struct SendState { pub live: bool, pub error: Option<String>, pub files: Vec<Offer>, pub friends: Vec<Friend>, next: u64 }
+pub struct SendState { pub live: bool, pub error: Option<String>, pub files: Vec<Offer>, pub friends: Vec<Friend>, next: u64,
+    /// Folders whose contents are being listed.
+    pub reading: Vec<PathBuf>, pub problems: Vec<String> }
 
 pub struct Sender {
     pub code: String, pub st: Arc<Mutex<SendState>>,
-    changed: watch::Sender<()>, quit: Arc<Notify>, task: tokio::task::JoinHandle<()>,
+    changed: watch::Sender<()>, quit: Arc<Notify>, task: tokio::task::JoinHandle<()>, repaint: Repaint,
 }
 
 impl Sender {
@@ -134,8 +144,8 @@ impl Sender {
         let st = Arc::new(Mutex::new(SendState::default()));
         let (changed, _) = watch::channel(());
         let quit = Arc::new(Notify::new());
-        let task = rt.spawn(host(code.clone(), st.clone(), changed.clone(), quit.clone(), repaint));
-        Sender { code, st, changed, quit, task }
+        let task = rt.spawn(host(code.clone(), st.clone(), changed.clone(), quit.clone(), repaint.clone()));
+        Sender { code, st, changed, quit, task, repaint }
     }
 
     /// Returns why files couldn't be added.
@@ -143,17 +153,39 @@ impl Sender {
         let mut bad = Vec::new();
         let mut st = self.st.lock().unwrap();
         for path in paths {
-            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| format!("Drive {}", path.display().to_string().trim_end_matches([':', '\\'])));
             match std::fs::metadata(&path) {
-                Ok(m) if m.is_dir() => bad.push(format!("“{name}” is a folder. Zip it first, then add the zip.")),
-                Ok(_) if st.files.iter().any(|f| f.path == path) => {}
-                Ok(m) => { st.next += 1; let id = st.next; st.files.push(Offer { id, name, size: m.len(), time: m.modified().ok(), path }); }
+                Ok(_) if st.files.iter().any(|f| f.path == path) || st.reading.contains(&path) => {}
+                Ok(m) if m.is_dir() => { st.reading.push(path.clone()); self.add_folder(path, name); }
+                Ok(m) => { st.next += 1; let id = st.next; st.files.push(Offer { id, name, size: m.len(), time: m.modified().ok(), path, folder: None }); }
                 Err(e) => bad.push(format!("“{name}” can't be read ({e}).")),
             }
         }
         drop(st);
         self.changed.send_replace(());
         bad
+    }
+    /// Lists what is in the folder in the background, which can take a while.
+    fn add_folder(&self, path: PathBuf, name: String) {
+        let (st, changed, repaint) = (self.st.clone(), self.changed.clone(), self.repaint.clone());
+        std::thread::spawn(move || {
+            let found = folder::scan(&path);
+            {
+                let mut st = st.lock().unwrap();
+                st.reading.retain(|p| *p != path);
+                match found {
+                    Ok(f) => {
+                        if f.unreadable > 0 { st.problems.push(format!("{} items in “{name}” can't be read and won't be sent.", f.unreadable)); }
+                        st.next += 1;
+                        let id = st.next;
+                        st.files.push(Offer { id, name, size: f.size, path, time: None, folder: Some(Arc::new(f)) });
+                    }
+                    Err(e) => st.problems.push(format!("“{name}” can't be read ({e}).")),
+                }
+            }
+            changed.send_replace(());
+            repaint();
+        });
     }
     pub fn remove(&self, id: u64) {
         self.st.lock().unwrap().files.retain(|f| f.id != id);
@@ -219,7 +251,7 @@ async fn friend(conn: &Connection, proof: &[u8; 32], st: &Arc<Mutex<SendState>>,
     let lists = async {
         loop {
             changed.borrow_and_update();
-            let list: Vec<Entry> = st.lock().unwrap().files.iter().map(|f| Entry { id: f.id, name: f.name.clone(), size: f.size }).collect();
+            let list: Vec<Entry> = st.lock().unwrap().files.iter().map(|f| Entry { id: f.id, name: f.name.clone(), size: f.size, folder: f.folder.as_ref().map(|f| f.sources.len()) }).collect();
             put(&mut tx, &list).await?;
             changed.changed().await?;
         }
@@ -253,6 +285,13 @@ async fn friend(conn: &Connection, proof: &[u8; 32], st: &Arc<Mutex<SendState>>,
 async fn send_file(mut tx: SendStream, mut rx: RecvStream, st: &Mutex<SendState>) -> Result<()> {
     let get: Get = take(&mut rx, 4096).await?;
     let offer = st.lock().unwrap().files.iter().find(|f| f.id == get.id).cloned();
+    if let Some(Offer { folder: Some(f), .. }) = &offer {
+        return match get.want {
+            Want::List => { put(&mut tx, &Ok::<_, String>(&f.list)).await?; tx.finish()?; let _ = tx.stopped().await; Ok(()) }
+            Want::Folder { at } => send_folder(tx, f, at, get.from, || st.lock().unwrap().files.iter().any(|f| f.id == get.id)).await,
+            Want::File => { put(&mut tx, &Err::<(), _>("This is a folder. Get the newest version of Toss to download it.")).await?; tx.finish()?; Ok(()) }
+        };
+    }
     let opened = offer.ok_or("Your friend removed this file.".to_string()).and_then(|o| block_in_place(|| {
         let e = |_| "Your friend's computer can't read this file. It may have been moved or deleted.".to_string();
         let mut f = std::fs::File::open(&o.path).map_err(e)?;
@@ -279,13 +318,44 @@ async fn send_file(mut tx: SendStream, mut rx: RecvStream, st: &Mutex<SendState>
     Ok(())
 }
 
+/// All files from number `at` on, the first one from byte `from`. Each is a row of blocks with their
+/// length in front, then END, or SKIP if it can't be read or isn't what it was when it was added.
+async fn send_folder(mut tx: SendStream, f: &Folder, at: usize, mut from: u64, still: impl Fn() -> bool) -> Result<()> {
+    let mut buf = vec![0u8; BLOCK];
+    for s in f.sources.iter().skip(at) {
+        let same = |file: &std::fs::File| file.metadata().is_ok_and(|m| m.len() == s.size && m.modified().ok() == s.time);
+        let mut file = block_in_place(|| {
+            let mut file = std::fs::File::open(&s.path).ok().filter(&same)?;
+            file.seek(std::io::SeekFrom::Start(from)).ok()?;
+            Some(file)
+        });
+        let mut left = s.size.saturating_sub(from);
+        from = 0;
+        while left > 0 && let Some(r) = &mut file {
+            if !still() { bail!("removed"); }
+            let n = left.min(BLOCK as u64) as usize;
+            if block_in_place(|| r.read_exact(&mut buf[..n])).is_err() { file = None; break; }
+            tx.write_all(&(n as u32).to_le_bytes()).await?;
+            tx.write_all(&buf[..n]).await?;
+            left -= n as u64;
+        }
+        if !still() { bail!("removed"); }
+        let end = if file.as_ref().is_some_and(&same) { END } else { SKIP };
+        tx.write_all(&end.to_le_bytes()).await?;
+    }
+    tx.finish()?;
+    let _ = tx.stopped().await;
+    Ok(())
+}
+
 // -------------------------------------------------------------------- receiving
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Step { Idle, Queued, Active, Saved(PathBuf) }
 
 #[derive(Clone)]
-pub struct Item { pub id: u64, pub name: String, pub size: u64, pub step: Step, pub got: u64, pub note: Option<String>, pub meter: Meter }
+pub struct Item { pub id: u64, pub name: String, pub size: u64, pub folder: Option<usize>, /// Files of a saved folder that are missing.
+    pub skipped: Vec<String>, pub step: Step, pub got: u64, pub note: Option<String>, pub meter: Meter }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Link { Looking, NotFound, Connected, Lost, Offline, NoInternet }
@@ -327,7 +397,7 @@ async fn guest(code: String, st: Arc<Mutex<RecvState>>, wake: Arc<Notify>, quit:
         tokio::select! { _ = sleep(Duration::from_secs(3)) => {} _ = quit.notified() => return }
     };
     let run = async {
-        let mut parts: HashMap<u64, Part> = HashMap::new(); // kept while reconnecting
+        let mut parts: Parts = HashMap::new(); // kept while reconnecting
         let (mut met, mut tries) = (false, 0);
         loop {
             if let Ok(Ok(conn)) = timeout(Duration::from_secs(20), ep.connect(host, ALPN)).await {
@@ -349,7 +419,7 @@ async fn guest(code: String, st: Arc<Mutex<RecvState>>, wake: Arc<Notify>, quit:
     let _ = timeout(Duration::from_secs(3), ep.close()).await;
 }
 
-async fn visit(conn: &Connection, hello: Hello, st: &Arc<Mutex<RecvState>>, wake: &Notify, parts: &mut HashMap<u64, Part>, repaint: &Repaint, met: &mut bool) -> Result<()> {
+async fn visit(conn: &Connection, hello: Hello, st: &Arc<Mutex<RecvState>>, wake: &Notify, parts: &mut Parts, repaint: &Repaint, met: &mut bool) -> Result<()> {
     let (mut tx, mut rx) = conn.open_bi().await?;
     put(&mut tx, &hello).await?;
     let first: Vec<Entry> = timeout(Duration::from_secs(15), take(&mut rx, 16 << 20)).await??;
@@ -367,29 +437,40 @@ async fn visit(conn: &Connection, hello: Hello, st: &Arc<Mutex<RecvState>>, wake
     };
     let work = async {
         loop {
+            let cancelled: Vec<u64> = { let s = st.lock().unwrap(); parts.keys().copied().filter(|id| !s.items.iter().any(|i| i.id == *id && i.step == Step::Active)).collect() };
+            for id in cancelled { let part = parts.remove(&id); block_in_place(|| drop(part)); } // deletes what there was
             let job = {
                 let mut s = st.lock().unwrap();
-                parts.retain(|id, _| s.items.iter().any(|i| i.id == *id && i.step == Step::Active)); // cancelled ones go
                 let dir = s.dir.clone();
                 let i = s.items.iter().position(|i| i.step == Step::Active).or_else(|| s.items.iter().position(|i| i.step == Step::Queued));
-                i.map(|i| { let i = &mut s.items[i]; i.step = Step::Active; (i.id, safe_name(&i.name), i.size, dir) })
+                i.map(|i| { let i = &mut s.items[i]; i.step = Step::Active; (i.id, safe_name(&i.name, 150), i.size, i.folder.is_some(), dir) })
             };
             repaint();
-            let Some((id, name, size, dir)) = job else { wake.notified().await; continue };
+            let Some((id, name, size, folder, dir)) = job else { wake.notified().await; continue };
             let set = |step: Step, note: Option<String>| if let Some(i) = st.lock().unwrap().items.iter_mut().find(|i| i.id == id && i.step == Step::Active) { i.step = step; i.note = note; };
             if !parts.contains_key(&id) {
-                match block_in_place(|| Part::create(&dir, &name, size)) { Ok(p) => { parts.insert(id, p); } Err(e) => { set(Step::Idle, Some(e)); continue; } }
+                let made = if folder {
+                    match fetch_list(conn, id).await? { Ok(l) => block_in_place(|| FolderPart::create(&dir, &name, size, l)).map(Kept::Folder), Err(e) => Err(e) }
+                } else { block_in_place(|| Part::create(&dir, &name, size)).map(Kept::File) };
+                match made { Ok(p) => { parts.insert(id, (p, dir)); } Err(e) => { set(Step::Idle, Some(e)); continue; } }
             }
-            let part = parts.get_mut(&id).unwrap();
-            match fetch(conn, &mut tx, id, part, st, wake, repaint).await? {
-                Got::All => {
-                    let p = parts.remove(&id).unwrap();
-                    match block_in_place(|| p.finish(&dir, &name)) {
-                        Ok(path) => { set(Step::Saved(path), None); put(&mut tx, &Note::Saved { id }).await?; }
+            let part = &mut parts.get_mut(&id).unwrap().0;
+            let got = match part {
+                Kept::File(p) => fetch(conn, &mut tx, id, p, st, wake, repaint).await?,
+                Kept::Folder(p) => fetch_folder(conn, &mut tx, id, p, st, wake, repaint).await?,
+            };
+            // It may have been cancelled during the last block.
+            let active = st.lock().unwrap().items.iter().any(|i| i.id == id && i.step == Step::Active);
+            match got {
+                Got::All if active => {
+                    let (p, dir) = parts.remove(&id).unwrap();
+                    let end = block_in_place(|| match p { Kept::File(p) => p.finish(&dir, &name).map(|p| (p, vec![])), Kept::Folder(p) => p.finish(&dir, &name) });
+                    match end {
+                        Ok((path, skipped)) => { if let Some(i) = st.lock().unwrap().items.iter_mut().find(|i| i.id == id) { i.skipped = skipped; } set(Step::Saved(path), None); put(&mut tx, &Note::Saved { id }).await?; }
                         Err(e) => { set(Step::Idle, Some(e)); put(&mut tx, &Note::Stopped).await?; }
                     }
                 }
-                Got::Cancelled => put(&mut tx, &Note::Stopped).await?,
+                Got::All | Got::Cancelled => put(&mut tx, &Note::Stopped).await?,
                 Got::Failed(e) => { set(Step::Idle, Some(e)); put(&mut tx, &Note::Stopped).await?; }
             }
         }
@@ -399,12 +480,70 @@ async fn visit(conn: &Connection, hello: Hello, st: &Arc<Mutex<RecvState>>, wake
     tokio::select! { r = lists => r, r = work => r, _ = path => Ok(()), e = conn.closed() => Err(anyhow!(e)) }
 }
 
+/// Unfinished downloads and the folder each is being saved in, which stays the same until it is done.
+type Parts = HashMap<u64, (Kept, PathBuf)>;
+enum Kept { File(Part), Folder(FolderPart) }
+
+async fn fetch_list(conn: &Connection, id: u64) -> Result<std::result::Result<List, String>> {
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    put(&mut tx, &Get { id, from: 0, want: Want::List }).await?;
+    tx.finish()?;
+    take(&mut rx, 256 << 20).await
+}
+
+async fn fetch_folder(conn: &Connection, notes: &mut SendStream, id: u64, part: &mut FolderPart, st: &Mutex<RecvState>, wake: &Notify, repaint: &Repaint) -> Result<Got> {
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    put(&mut tx, &Get { id, from: part.from, want: Want::Folder { at: part.at } }).await?;
+    tx.finish()?;
+    let wanted = || st.lock().unwrap().items.iter().any(|i| i.id == id && i.step == Step::Active);
+    let show = |got: u64, first: bool| if let Some(i) = st.lock().unwrap().items.iter_mut().find(|i| i.id == id) { i.got = got; if first { i.meter = Meter::new(got); } else { i.meter.add(got); } };
+    show(part.got(), true);
+    put(notes, &Note::At { id, got: part.got() }).await?;
+    let end = {
+        let receive = async {
+            let mut buf = vec![0u8; BLOCK];
+            let mut told = Instant::now();
+            while !part.complete() {
+                // Data that keeps coming would keep `cancelled` below from getting its turn.
+                if !wanted() { return Ok(Got::Cancelled); }
+                let mut len = [0u8; 4];
+                rx.read_exact(&mut len).await?;
+                let r = match u32::from_le_bytes(len) {
+                    END => block_in_place(|| part.next(true)),
+                    SKIP => block_in_place(|| part.next(false)),
+                    n if n as usize <= BLOCK => { let b = &mut buf[..n as usize]; rx.read_exact(b).await?; block_in_place(|| part.write(b)) }
+                    _ => Err("Something else arrived than expected.".into()),
+                };
+                if let Err(e) = r { return Ok(Got::Failed(e)); }
+                if told.elapsed() > Duration::from_millis(200) {
+                    told = Instant::now();
+                    show(part.got(), false);
+                    repaint();
+                    put(notes, &Note::At { id, got: part.got() }).await?;
+                }
+            }
+            anyhow::Ok(Got::All)
+        };
+        let cancelled = async { while wanted() { wake.notified().await; } };
+        tokio::select! { r = receive => r, _ = cancelled => Ok(Got::Cancelled) }
+    };
+    match end {
+        Err(e) if conn.close_reason().is_some() => Err(e),
+        Err(_) => {
+            // Only this folder was cut off. Give a new file list time to say that it was removed.
+            sleep(Duration::from_millis(300)).await;
+            Ok(if wanted() { Got::Failed("Your friend's computer stopped sending this folder. Try again.".into()) } else { Got::Cancelled })
+        }
+        Ok(g) => { let _ = rx.stop(BYE); show(part.got(), false); Ok(g) }
+    }
+}
+
 enum Got { All, Cancelled, Failed(String) }
 
 /// Err means that the connection is gone; the part is kept to continue later.
 async fn fetch(conn: &Connection, notes: &mut SendStream, id: u64, part: &mut Part, st: &Mutex<RecvState>, wake: &Notify, repaint: &Repaint) -> Result<Got> {
     let (mut tx, mut rx) = conn.open_bi().await?;
-    put(&mut tx, &Get { id, from: part.got }).await?;
+    put(&mut tx, &Get { id, from: part.got, want: Want::File }).await?;
     tx.finish()?;
     let size = {
         let mut s = st.lock().unwrap();
@@ -446,6 +585,6 @@ async fn fetch(conn: &Connection, notes: &mut SendStream, id: u64, part: &mut Pa
 fn merge(items: &mut Vec<Item>, list: Vec<Entry>) {
     items.retain(|i| matches!(i.step, Step::Saved(_)) || list.iter().any(|e| e.id == i.id));
     for e in list {
-        if !items.iter().any(|i| i.id == e.id) { items.push(Item { id: e.id, name: e.name, size: e.size, step: Step::Idle, got: 0, note: None, meter: Meter::new(0) }); }
+        if !items.iter().any(|i| i.id == e.id) { items.push(Item { id: e.id, name: e.name, size: e.size, folder: e.folder, skipped: vec![], step: Step::Idle, got: 0, note: None, meter: Meter::new(0) }); }
     }
 }

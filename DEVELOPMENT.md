@@ -7,6 +7,11 @@ Rust with egui. One Windows exe that needs nothing installed.
   relays when a network blocks that. A receiver must prove it knows the code before it sees any file name.
 - **Downloads** (`src/files.rs`) go to disk as they arrive. The unfinished file is marked for deletion from the start, so
   Windows removes it if the download is cancelled or the app stops for any reason.
+- **Folders** (`src/folder.rs`): listed once when added; links to other folders are left out. The receiver gets the list,
+  then all files over one stream, and continues at the file and byte where it stopped. Files that changed or can't be read
+  are skipped and named. The folder is built in `<name>.N.toss-part` and renamed when complete. After a crash that folder
+  stays until the next start, which deletes the ones whose lock file isn't held.
+- **Versions**: 0.1.0 knows only files. New fields in messages must be optional; it gets a "newest version" reply for folders.
 - **Window**: `src/app.rs`. It uses the fonts that come with Windows.
 
 ## Build

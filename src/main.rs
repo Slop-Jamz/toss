@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"] // no console window
 mod app;
 mod files;
+mod folder;
 mod net;
 mod selftest;
 
