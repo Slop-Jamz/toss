@@ -1,0 +1,31 @@
+[package]
+name = "toss"
+version = "0.1.0"
+edition = "2024"
+description = "Send files directly to friends with a short code"
+
+[dependencies]
+iroh = "1.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+argon2 = "0.6"
+getrandom = "0.3"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "links"] }
+rfd = "0.18"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_System_Power"] }
+
+[profile.release]
+opt-level = "s" # small enough for Discord; the network and encryption code stays fast
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package.noq-proto]
+opt-level = 3
+[profile.release.package.noq-udp]
+opt-level = 3
+[profile.release.package.iroh]
+opt-level = 3
